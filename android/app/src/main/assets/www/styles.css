@@ -115,6 +115,9 @@ button{font:inherit;color:inherit;background:none;border:none;cursor:pointer}
   padding:9px 30px;border-radius:999px;
   font-size:14px;font-weight:550;color:var(--ink-3);
   transition:color .35s;
+  /* flex:1 keeps every button (and thus the thumb) exactly 1/3 wide */
+  flex:1 1 0;
+  min-width:0;
 }
 .mode-btn.active{color:var(--ink)}
 .mode-btn:not(.active):hover{color:var(--ink-2)}
@@ -390,8 +393,8 @@ body.sleep-dim{cursor:none}
   .topbar{padding:14px 18px 4px}
   .mark{width:27px;height:27px}
   .brand-name{font-size:15px}
-  .mode-btn{padding:8px 0;width:88px;font-size:13px}
-  .mode-switch{width:100%;max-width:300px}
+  .mode-btn{padding:8px 0;font-size:13px}
+  .mode-switch{width:min(300px,100%)}
   .transport{width:132px;height:132px}
   .play-btn{width:80px;height:80px}
   .play-btn .ic{width:31px;height:31px}
@@ -400,6 +403,11 @@ body.sleep-dim{cursor:none}
   .mixer-tracks{grid-template-columns:1fr 1fr 1fr;gap:10px}
   .track-name{font-size:12px}
   .toasts{bottom:calc(170px + env(safe-area-inset-bottom))}
+  /* lighter glass blur on phones: big GPU saving, fewer audio underruns */
+  .glass{
+    -webkit-backdrop-filter:blur(14px) saturate(140%);
+    backdrop-filter:blur(14px) saturate(140%);
+  }
 }
 @media (max-height:740px){
   .stage-wrap{gap:14px}

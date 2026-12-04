@@ -37,7 +37,7 @@ window.HalcyonAudio = (function () {
       ],
       chordDur: 8, attack: 2.6, release: 3.4,
       voiceGain: 0.085, padCutoff: 1050, padLfo: 190,
-      pulse: { interval: 1.0, freq: 84, drop: 46, dur: 0.42, gain: 0.30, pattern: 'beat' },
+      pulse: { interval: 1.0, freq: 84, drop: 46, dur: 0.42, gain: 0.26, pattern: 'beat' },
       sparkle: { min: 4, max: 9, gain: 0.055, octaves: [1, 2] },
       reverbMix: 0.34,
     },
@@ -51,7 +51,7 @@ window.HalcyonAudio = (function () {
       ],
       chordDur: 10, attack: 3.2, release: 4.2,
       voiceGain: 0.08, padCutoff: 880, padLfo: 150,
-      pulse: { interval: 1.36, freq: 72, drop: 40, dur: 0.5, gain: 0.2, pattern: 'heartbeat' },
+      pulse: { interval: 1.36, freq: 72, drop: 40, dur: 0.5, gain: 0.17, pattern: 'heartbeat' },
       sparkle: { min: 3, max: 7, gain: 0.06, octaves: [1, 2] },
       reverbMix: 0.44,
     },
@@ -65,7 +65,7 @@ window.HalcyonAudio = (function () {
       ],
       chordDur: 14, attack: 4.5, release: 5.5,
       voiceGain: 0.082, padCutoff: 640, padLfo: 110,
-      pulse: { interval: 1.8, freq: 60, drop: 34, dur: 0.6, gain: 0.15, pattern: 'beat' },
+      pulse: { interval: 1.8, freq: 60, drop: 34, dur: 0.6, gain: 0.13, pattern: 'beat' },
       sparkle: { min: 8, max: 18, gain: 0.04, octaves: [1] },
       reverbMix: 0.54,
     },
@@ -192,16 +192,29 @@ window.HalcyonAudio = (function () {
     E.master = ctx.createGain();
     E.master.gain.value = 0.0001;
     E.limiter = ctx.createDynamicsCompressor();
-    E.limiter.threshold.value = -12;
+    E.limiter.threshold.value = -14;
     E.limiter.knee.value = 18;
     E.limiter.ratio.value = 5;
-    E.limiter.attack.value = 0.004;
-    E.limiter.release.value = 0.28;
+    E.limiter.attack.value = 0.002;
+    E.limiter.release.value = 0.24;
+    // Final soft-clip stage: the limiter cannot catch very fast transients
+    // (rain droplets have ~4-9ms attacks), so residual overshoots used to
+    // hard-clip at the device output — audible as pops/crackles. A tanh
+    // waveshaper turns any overshoot into gentle saturation instead.
+    E.shaper = ctx.createWaveShaper();
+    const sc = new Float32Array(1024);
+    for (let i = 0; i < 1024; i++) {
+      const x = (i / 1023) * 2 - 1;
+      sc[i] = Math.tanh(2.2 * x) / Math.tanh(2.2);
+    }
+    E.shaper.curve = sc;
+    E.shaper.oversample = '2x';
     E.analyser = ctx.createAnalyser();
     E.analyser.fftSize = 512;
     E.analyser.smoothingTimeConstant = 0.82;
     E.master.connect(E.limiter);
-    E.limiter.connect(E.analyser);
+    E.limiter.connect(E.shaper);
+    E.shaper.connect(E.analyser);
     E.analyser.connect(ctx.destination);
     E.freqData = new Uint8Array(E.analyser.frequencyBinCount);
 
@@ -215,12 +228,12 @@ window.HalcyonAudio = (function () {
     // shared warm reverb
     E.reverb = ctx.createConvolver();
     E.reverbReturn = ctx.createGain();
-    E.reverbReturn.gain.value = 0.9;
+    E.reverbReturn.gain.value = 0.75;
     E.reverb.connect(E.reverbReturn);
     E.reverbReturn.connect(E.master);
 
-    // buffers (one-time, fast)
-    E.reverb.buffer = makeImpulse(5, 2.8, 0.32);
+    // buffers (one-time, fast) — 3s IR: lush but half the convolution CPU of 5s
+    E.reverb.buffer = makeImpulse(3, 2.6, 0.32);
     E.brownBuf = makeBrown(Math.floor(ctx.sampleRate * 24));
     E.whiteBuf = makeLoopWhite(Math.floor(ctx.sampleRate * 4));
     E.noiseBuf = makePlainWhite(Math.floor(ctx.sampleRate * 2));
@@ -262,7 +275,7 @@ window.HalcyonAudio = (function () {
     E.rainBedSrc.loop = true;
     const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 400;
     const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 8200;
-    const bedGain = ctx.createGain(); bedGain.gain.value = 0.5;
+    const bedGain = ctx.createGain(); bedGain.gain.value = 0.42;
     const gust = ctx.createOscillator(); gust.frequency.value = 0.07;
     const gustG = ctx.createGain(); gustG.gain.value = 0.11;
     gust.connect(gustG); gustG.connect(bedGain.gain); gust.start();
@@ -282,7 +295,7 @@ window.HalcyonAudio = (function () {
     bp.Q.value = rnd(4, 9);
     const g = ctx.createGain();
     g.gain.setValueAtTime(0, t);
-    g.gain.linearRampToValueAtTime(rnd(0.04, 0.13), t + 0.004);
+    g.gain.linearRampToValueAtTime(rnd(0.032, 0.104), t + 0.010);
     g.gain.exponentialRampToValueAtTime(0.0001, t + dur + rnd(0.06, 0.2));
     src.connect(bp); bp.connect(g); g.connect(E.rainBus);
     src.start(t, Math.random() * 1.4, dur + 0.3);
@@ -297,7 +310,7 @@ window.HalcyonAudio = (function () {
     o.frequency.exponentialRampToValueAtTime(f * rnd(0.5, 0.75), t + 0.14);
     const g = ctx.createGain();
     g.gain.setValueAtTime(0, t);
-    g.gain.linearRampToValueAtTime(rnd(0.02, 0.05), t + 0.006);
+    g.gain.linearRampToValueAtTime(rnd(0.016, 0.04), t + 0.008);
     g.gain.exponentialRampToValueAtTime(0.0001, t + 0.22);
     o.connect(g); g.connect(E.rainBus);
     o.start(t); o.stop(t + 0.3);
@@ -518,7 +531,7 @@ window.HalcyonAudio = (function () {
           if (E.dropNext < now - 0.5) E.dropNext = now + 0.05;
           while (E.dropNext < horizon) {
             playDroplet(E.dropNext);
-            E.dropNext += rnd(0.04, 0.2);
+            E.dropNext += rnd(0.07, 0.32);
           }
           if (E.dripNext < now - 0.5) E.dripNext = now + rnd(0.5, 2);
           while (E.dripNext < horizon) {
@@ -540,7 +553,7 @@ window.HalcyonAudio = (function () {
     if (ctx.state === 'suspended') ctx.resume();
     E.master.gain.cancelScheduledValues(now);
     E.master.gain.setValueAtTime(Math.max(E.master.gain.value, 0.0001), now);
-    E.master.gain.linearRampToValueAtTime(0.9, now + 1.2);
+    E.master.gain.linearRampToValueAtTime(0.82, now + 1.2);
     ensureNoise();
     if (!E.perf) E.perf = createPerformance(E.mode);
     startScheduler();
@@ -568,7 +581,7 @@ window.HalcyonAudio = (function () {
     if (ctx.state === 'suspended') ctx.resume();
     E.master.gain.cancelScheduledValues(now);
     E.master.gain.setValueAtTime(Math.max(E.master.gain.value, 0.0001), now);
-    E.master.gain.linearRampToValueAtTime(0.9, now + 0.9);
+    E.master.gain.linearRampToValueAtTime(0.82, now + 0.9);
     ensureNoise();
     if (!E.perf) E.perf = createPerformance(E.mode);
   }

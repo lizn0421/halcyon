@@ -91,6 +91,34 @@
   function isEndless() { return durationMs() === 0; }
   function remainingMs() { return durationMs() - state.elapsed; }
 
+  /* ---------- Android native bridge (no-op on the web) ---------- */
+
+  let lastNativePush = 0;
+  function notifyNative(force) {
+    try {
+      const b = window.HalcyonAndroid;
+      if (!b || !b.state) return;
+      const now = performance.now();
+      if (!force && now - lastNativePush < 15000) return;
+      lastNativePush = now;
+      b.state(JSON.stringify({
+        phase: state.phase,
+        mode: state.mode,
+        rem: isEndless() ? -1 : Math.round(remainingMs() / 1000),
+      }));
+    } catch (e) { /* bridge unavailable */ }
+  }
+
+  /* Called from the Android notification / media service. */
+  window.__halcyonToggle = function () {
+    if (state.phase === 'playing') pauseSession();
+    else if (state.phase === 'paused') resumeSession();
+    else startSession();
+  };
+  window.__halcyonStop = function () {
+    if (state.phase === 'playing' || state.phase === 'paused') finish(true);
+  };
+
   /* ---------- phase / UI sync ---------- */
 
   function setPhase(phase) {
@@ -106,6 +134,7 @@
     }
     pokeDim();
     updateClock();
+    notifyNative(true);
   }
 
   function updateClock() {
@@ -242,6 +271,7 @@
       }
     }
     updateClock();
+    if (state.phase === 'playing') notifyNative(false);
   }, 250);
 
   /* ---------- history & streaks ---------- */
@@ -541,11 +571,15 @@
 
   /* ---------- save in-progress session on page hide ---------- */
 
-  window.addEventListener('pagehide', () => {
+  function saveInProgress() {
     if (state.phase === 'playing' && state.elapsed >= 60000) {
       state.sessions.unshift({ t: Date.now(), mode: state.mode, s: Math.round(state.elapsed / 1000) });
       LS.set('sessions', state.sessions);
     }
+  }
+  window.addEventListener('pagehide', saveInProgress);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') saveInProgress();
   });
 
   /* ---------- init ---------- */
