@@ -1,0 +1,24 @@
+# build artifacts
+android/build/
+android/*.apk
+android/*.apk.idsig
+*.apk
+*.idsig
+
+# signing key & credentials (keep your own local copy!)
+android/halcyon.keystore
+android/keystore.properties
+*.keystore
+*.jks
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.idea/
+.vscode/
+
+# web tooling (if added later)
+node_modules/
+*.log
