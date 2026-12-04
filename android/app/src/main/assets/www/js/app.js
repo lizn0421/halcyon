@@ -118,6 +118,9 @@
   window.__halcyonStop = function () {
     if (state.phase === 'playing' || state.phase === 'paused') finish(true);
   };
+  window.__halcyonNativePause = function () {
+    if (state.phase === 'playing') pauseSession();
+  };
 
   /* ---------- phase / UI sync ---------- */
 

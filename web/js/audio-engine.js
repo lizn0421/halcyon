@@ -74,28 +74,27 @@ window.HalcyonAudio = (function () {
   /* ---------- engine state ---------- */
 
   const E = {
-    ctx: null, master: null, limiter: null, analyser: null, freqData: null,
+    ctx: null, master: null, limiter: null, shaper: null, analyser: null, freqData: null,
     layers: null,          // { music, brown, rain } user-level gains
     reverb: null, reverbReturn: null,
-    brownBuf: null, whiteBuf: null, noiseBuf: null,
-    brownSrc: null, rainBedSrc: null, rainBus: null,
+    brownBuf: null, rainLoopBuf: null, rainLoopPromise: null,
+    brownSrc: null, rainSrc: null,
     perf: null,            // active musical performance
     schedulerId: null, suspendTimer: 0,
     playing: false, fading: false, noiseOn: false,
     mode: 'focus',
     level: { music: 0.7, brown: 0.15, rain: 0 },
-    dropNext: 0, dripNext: 0,
   };
 
   /* ---------- buffers ---------- */
 
-  function makeImpulse(dur, decay, dark) {
-    const ctx = E.ctx, sr = ctx.sampleRate, len = Math.floor(sr * dur);
-    const buf = ctx.createBuffer(2, len, sr);
+  function makeImpulse(ctx, dur, decay, dark) {
+    const sr = ctx.sampleRate, len = Math.floor(sr * dur);
+    const buf = ctx.createBuffer(1, len, sr);   // mono IR: ~2x cheaper convolution
     const k = Math.min(0.5, 0.07 + dark * 0.35);
     let peak = 1e-6;
-    for (let ch = 0; ch < 2; ch++) {
-      const d = buf.getChannelData(ch);
+    {
+      const d = buf.getChannelData(0);
       let lp = 0;
       for (let i = 0; i < len; i++) {
         const white = Math.random() * 2 - 1;
@@ -104,10 +103,7 @@ window.HalcyonAudio = (function () {
         const a = Math.abs(d[i]);
         if (a > peak) peak = a;
       }
-    }
-    const g = 0.45 / peak;
-    for (let ch = 0; ch < 2; ch++) {
-      const d = buf.getChannelData(ch);
+      const g = 0.45 / peak;
       for (let i = 0; i < len; i++) d[i] *= g;
     }
     return buf;
@@ -148,35 +144,6 @@ window.HalcyonAudio = (function () {
     return buf;
   }
 
-  function makeLoopWhite(N) {
-    const sr = E.ctx.sampleRate;
-    const F = Math.floor(sr * 0.25);
-    const buf = E.ctx.createBuffer(2, N, sr);
-    for (let ch = 0; ch < 2; ch++) {
-      const d = buf.getChannelData(ch);
-      // generate into temp with fold-back crossfade for a seamless loop
-      const temp = new Float32Array(N + F);
-      for (let i = 0; i < N + F; i++) temp[i] = Math.random() * 2 - 1;
-      for (let i = 0; i < N; i++) {
-        if (i < F) {
-          const t = i / F;
-          d[i] = temp[i] * t + temp[N + i] * (1 - t);
-        } else {
-          d[i] = temp[i];
-        }
-      }
-    }
-    return buf;
-  }
-
-  function makePlainWhite(N) {
-    const sr = E.ctx.sampleRate;
-    const buf = E.ctx.createBuffer(1, N, sr);
-    const d = buf.getChannelData(0);
-    for (let i = 0; i < N; i++) d[i] = Math.random() * 2 - 1;
-    return buf;
-  }
-
   /* ---------- setup ---------- */
 
   function init() {
@@ -185,7 +152,9 @@ window.HalcyonAudio = (function () {
       return;
     }
     const AC = window.AudioContext || window.webkitAudioContext;
-    const ctx = new AC();
+    // 'playback' latencyHint: larger output buffers — rides out main-thread
+    // jank on phones instead of underruning (the crackle the user heard).
+    const ctx = new AC({ latencyHint: 'playback' });
     E.ctx = ctx;
 
     // master chain: layers → master → limiter → analyser → out
@@ -232,11 +201,11 @@ window.HalcyonAudio = (function () {
     E.reverb.connect(E.reverbReturn);
     E.reverbReturn.connect(E.master);
 
-    // buffers (one-time, fast) — 3s IR: lush but half the convolution CPU of 5s
-    E.reverb.buffer = makeImpulse(3, 2.6, 0.32);
+    // buffers (one-time, fast)
+    // mono 2.4s IR: ~1/3 the convolution CPU of the old stereo 5s one
+    E.reverb.buffer = makeImpulse(ctx, 2.4, 2.6, 0.32);
     E.brownBuf = makeBrown(Math.floor(ctx.sampleRate * 24));
-    E.whiteBuf = makeLoopWhite(Math.floor(ctx.sampleRate * 4));
-    E.noiseBuf = makePlainWhite(Math.floor(ctx.sampleRate * 2));
+    // rain loop renders offline on first use (see renderRainLoop)
 
     // apply stored levels
     for (const k of Object.keys(E.level)) setLevel(k, E.level[k]);
@@ -253,6 +222,86 @@ window.HalcyonAudio = (function () {
 
   /* ---------- noise & rain layers ---------- */
 
+  /* Pre-render the entire rain texture (bed + droplets + drips) into one
+     seamless ~26s stereo loop, offline. Playback is then a single looping
+     BufferSource instead of 20+ new nodes every second — the difference
+     between smooth audio and underrun crackles on phones. */
+  function renderRainLoop() {
+    if (E.rainLoopPromise) return E.rainLoopPromise;
+    const ctx = E.ctx;
+    const sr = ctx.sampleRate;
+    const DUR = 26, N = Math.floor(sr * DUR), F = Math.floor(sr * 0.5);
+    E.rainLoopPromise = new Promise((resolve) => {
+      const oc = new (window.OfflineAudioContext || window.webkitOfflineAudioContext)(2, N + F, sr);
+        const src = oc.createBufferSource();
+        src.buffer = makeWhiteBuf(oc, N + F);
+        const hp = oc.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 400;
+        const lp = oc.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 8200;
+        const bed = oc.createGain(); bed.gain.value = 0.42;
+        src.connect(hp); hp.connect(lp); lp.connect(bed); bed.connect(oc.destination);
+        src.start(0);
+        // droplets: filtered noise bursts, ~5/s average
+        let t = 0.05;
+        while (t < DUR - 0.3) {
+          const d = oc.createBufferSource();
+          d.buffer = src.buffer;
+          d.playbackRate.value = rnd(0.8, 1.3);
+          const dur = rnd(0.03, 0.09);
+          const bp = oc.createBiquadFilter();
+          bp.type = 'bandpass';
+          bp.frequency.value = rnd(1200, 5200);
+          bp.Q.value = rnd(4, 9);
+          const g = oc.createGain();
+          g.gain.setValueAtTime(0, t);
+          g.gain.linearRampToValueAtTime(rnd(0.032, 0.104), t + 0.010);
+          g.gain.exponentialRampToValueAtTime(0.0001, t + dur + rnd(0.06, 0.2));
+          d.connect(bp); bp.connect(g); g.connect(oc.destination);
+          d.start(t, Math.random() * 1.4, dur + 0.3);
+          t += rnd(0.07, 0.32);
+        }
+        // drips: pitched sine blips
+        t = 0.4;
+        while (t < DUR - 0.4) {
+          const o = oc.createOscillator();
+          o.type = 'sine';
+          const f = rnd(700, 1500);
+          o.frequency.setValueAtTime(f, t);
+          o.frequency.exponentialRampToValueAtTime(f * rnd(0.5, 0.75), t + 0.14);
+          const g = oc.createGain();
+          g.gain.setValueAtTime(0, t);
+          g.gain.linearRampToValueAtTime(rnd(0.016, 0.04), t + 0.008);
+          g.gain.exponentialRampToValueAtTime(0.0001, t + 0.22);
+          o.connect(g); g.connect(oc.destination);
+          o.start(t); o.stop(t + 0.3);
+          t += rnd(0.8, 3.8);
+        }
+        oc.startRendering().then((rendered) => {
+          // fold-back crossfade tail into head for a seamless loop
+          const out = ctx.createBuffer(2, N, sr);
+          for (let ch = 0; ch < 2; ch++) {
+            const src = rendered.getChannelData(ch);
+            const dst = out.getChannelData(ch);
+            for (let i = 0; i < N; i++) {
+              if (i < F) {
+                const w = i / F;
+                dst[i] = src[i] * w + src[N + i] * (1 - w);
+              } else dst[i] = src[i];
+            }
+          }
+          E.rainLoopBuf = out;
+          resolve();
+        });
+    });
+    return E.rainLoopPromise;
+  }
+
+  function makeWhiteBuf(oc, n) {
+    const b = oc.createBuffer(1, n, oc.sampleRate);
+    const d = b.getChannelData(0);
+    for (let i = 0; i < n; i++) d[i] = Math.random() * 2 - 1;
+    return b;
+  }
+
   function ensureNoise() {
     if (E.noiseOn || !E.ctx) return;
     E.noiseOn = true;
@@ -267,53 +316,16 @@ window.HalcyonAudio = (function () {
     E.brownSrc.connect(bHP); bHP.connect(bLP); bLP.connect(E.layers.brown);
     E.brownSrc.start();
 
-    // rain: band-passed noise bed with slow gusts
-    E.rainBus = ctx.createGain();
-    E.rainBus.connect(E.layers.rain);
-    E.rainBedSrc = ctx.createBufferSource();
-    E.rainBedSrc.buffer = E.whiteBuf;
-    E.rainBedSrc.loop = true;
-    const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 400;
-    const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 8200;
-    const bedGain = ctx.createGain(); bedGain.gain.value = 0.42;
-    const gust = ctx.createOscillator(); gust.frequency.value = 0.07;
-    const gustG = ctx.createGain(); gustG.gain.value = 0.11;
-    gust.connect(gustG); gustG.connect(bedGain.gain); gust.start();
-    E.rainBedSrc.connect(hp); hp.connect(lp); lp.connect(bedGain); bedGain.connect(E.rainBus);
-    E.rainBedSrc.start();
-  }
-
-  function playDroplet(t) {
-    const ctx = E.ctx;
-    const src = ctx.createBufferSource();
-    src.buffer = E.noiseBuf;
-    src.playbackRate.value = rnd(0.8, 1.3);
-    const dur = rnd(0.03, 0.09);
-    const bp = ctx.createBiquadFilter();
-    bp.type = 'bandpass';
-    bp.frequency.value = rnd(1200, 5200);
-    bp.Q.value = rnd(4, 9);
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(0, t);
-    g.gain.linearRampToValueAtTime(rnd(0.032, 0.104), t + 0.010);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + dur + rnd(0.06, 0.2));
-    src.connect(bp); bp.connect(g); g.connect(E.rainBus);
-    src.start(t, Math.random() * 1.4, dur + 0.3);
-  }
-
-  function playDrip(t) {
-    const ctx = E.ctx;
-    const o = ctx.createOscillator();
-    o.type = 'sine';
-    const f = rnd(700, 1500);
-    o.frequency.setValueAtTime(f, t);
-    o.frequency.exponentialRampToValueAtTime(f * rnd(0.5, 0.75), t + 0.14);
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(0, t);
-    g.gain.linearRampToValueAtTime(rnd(0.016, 0.04), t + 0.008);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.22);
-    o.connect(g); g.connect(E.rainBus);
-    o.start(t); o.stop(t + 0.3);
+    // rain: one pre-rendered seamless loop (bed + droplets + drips)
+    renderRainLoop().then(() => {
+      if (!E.noiseOn || !E.rainLoopBuf) return;
+      const s = ctx.createBufferSource();
+      s.buffer = E.rainLoopBuf;
+      s.loop = true;
+      s.connect(E.layers.rain);
+      s.start();
+      E.rainSrc = s;
+    });
   }
 
   /* ---------- musical performance (one per mode) ---------- */
@@ -521,25 +533,7 @@ window.HalcyonAudio = (function () {
           p.nextSparkle += rnd(p.cfg.sparkle.min, p.cfg.sparkle.max);
         }
       }
-
-      // rain texture (droplets + drips), only if rain is audible
-      if (E.rainBus) {
-        if (E.level.rain <= 0.002) {
-          E.dropNext = horizon + 0.01;
-          E.dripNext = horizon + 0.01;
-        } else {
-          if (E.dropNext < now - 0.5) E.dropNext = now + 0.05;
-          while (E.dropNext < horizon) {
-            playDroplet(E.dropNext);
-            E.dropNext += rnd(0.07, 0.32);
-          }
-          if (E.dripNext < now - 0.5) E.dripNext = now + rnd(0.5, 2);
-          while (E.dripNext < horizon) {
-            playDrip(E.dripNext);
-            E.dripNext += rnd(0.8, 3.8);
-          }
-        }
-      }
+      // (rain is a pre-rendered seamless loop — nothing to schedule)
     }, 90);
   }
 

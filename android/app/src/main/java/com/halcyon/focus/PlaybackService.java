@@ -8,6 +8,10 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
+import android.media.session.MediaSession;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
@@ -26,6 +30,9 @@ public class PlaybackService extends Service {
     private String phase = "playing";
     private String mode = "focus";
     private int rem = -1;
+    private MediaSession mediaSession;
+    private AudioManager audioManager;
+    private AudioFocusRequest focusRequest;
 
     @Override
     public void onCreate() {
@@ -37,6 +44,51 @@ public class PlaybackService extends Service {
             ch.setDescription("Keeps Halcyon playing with the screen off");
             nm.createNotificationChannel(ch);
         }
+
+        // MediaSession marks the app as an active media player: MIUI's
+        // aggressive background freezer treats media apps far more gently,
+        // and lock-screen media controls come for free.
+        mediaSession = new MediaSession(this, "Halcyon");
+        mediaSession.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS
+                | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
+        mediaSession.setCallback(new MediaSession.Callback() {
+            @Override
+            public void onPlay() { MainActivity.runJs("window.__halcyonToggle && window.__halcyonToggle()"); }
+            @Override
+            public void onPause() { MainActivity.runJs("window.__halcyonToggle && window.__halcyonToggle()"); }
+            @Override
+            public void onStop() { MainActivity.runJs("window.__halcyonStop && window.__halcyonStop()"); }
+        });
+        mediaSession.setActive(true);
+
+        // Hold audio focus while playing so the mixer treats us as media.
+        audioManager = (AudioManager) getSystemService(AUDIO_SERVICE);
+        requestFocus();
+    }
+
+    private void requestFocus() {
+        try {
+            AudioAttributes attrs = new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build();
+            if (Build.VERSION.SDK_INT >= 26) {
+                focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                        .setAudioAttributes(attrs)
+                        .setWillPauseWhenDucked(false)
+                        .build();
+                audioManager.requestAudioFocus(focusRequest);
+            } else {
+                audioManager.requestAudioFocus(null, AudioManager.STREAM_MUSIC,
+                        AudioManager.AUDIOFOCUS_GAIN);
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private void abandonFocus() {
+        try {
+            if (focusRequest != null) audioManager.abandonAudioFocusRequest(focusRequest);
+        } catch (Exception ignored) { }
     }
 
     @Override
@@ -66,7 +118,24 @@ public class PlaybackService extends Service {
 
     /** Reflect the current state: foreground + wake lock when playing. */
     private void sync() {
-        if ("playing".equals(phase)) {
+        boolean playing = "playing".equals(phase);
+        // MediaSession state — keeps the system aware we're actively playing
+        mediaSession.setPlaybackState(new android.media.session.PlaybackState.Builder()
+                .setState(playing
+                        ? android.media.session.PlaybackState.STATE_PLAYING
+                        : android.media.session.PlaybackState.STATE_PAUSED, 0, 1f)
+                .setActions(android.media.session.PlaybackState.ACTION_PLAY
+                        | android.media.session.PlaybackState.ACTION_PAUSE
+                        | android.media.session.PlaybackState.ACTION_STOP)
+                .build());
+        try {
+            mediaSession.setMetadata(new android.media.MediaMetadata.Builder()
+                    .putString(android.media.MediaMetadata.METADATA_KEY_TITLE, "Halcyon")
+                    .putString(android.media.MediaMetadata.METADATA_KEY_ARTIST,
+                            MainActivity.getModeLabel(mode))
+                    .build());
+        } catch (Exception ignored) { }
+        if (playing) {
             startInForeground();
             acquire();
         } else {
@@ -128,6 +197,12 @@ public class PlaybackService extends Service {
                         playing ? "Pause" : "Play", pToggle).build())
                 .addAction(new Notification.Action.Builder(null,
                         "End", pStop).build());
+        try {
+            // media-style notification: lock-screen controls + "now playing" treatment
+            b.setStyle(new Notification.MediaStyle()
+                    .setMediaSession(mediaSession.getSessionToken())
+                    .setShowActionsInCompactView(0, 1));
+        } catch (Exception ignored) { }
         return b.build();
     }
 
@@ -145,6 +220,8 @@ public class PlaybackService extends Service {
     @Override
     public void onDestroy() {
         release();
+        abandonFocus();
+        try { mediaSession.setActive(false); mediaSession.release(); } catch (Exception ignored) { }
         super.onDestroy();
     }
 

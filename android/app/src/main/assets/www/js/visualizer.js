@@ -62,6 +62,12 @@ window.HalcyonViz = function (canvas) {
   const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   const motionScale = reduced ? 0.3 : 1;
 
+  /* Lite render path for phones: the full-fat 60fps canvas was pushing the
+     WebView main thread to ~15ms/frame (92% janky), starving the audio
+     scheduler — measured cause of the crackles. Halve the frame rate and
+     drop the two most expensive passes; the art still breathes. */
+  const lite = !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+
   /* stars in fractional coordinates so they survive resizes */
   const stars = [];
   for (let i = 0; i < 90; i++) {
@@ -101,8 +107,9 @@ window.HalcyonViz = function (canvas) {
     const dpr = Math.min(window.devicePixelRatio || 1, 1.6);
     const area = window.innerWidth * window.innerHeight;
     const q = area > 1500 * 900 ? 0.55 : 0.75;
-    canvas.width = Math.max(2, Math.round(window.innerWidth * dpr * q));
-    canvas.height = Math.max(2, Math.round(window.innerHeight * dpr * q));
+    const scale = lite ? q * 0.6 : q;   // smaller canvas on phones
+    canvas.width = Math.max(2, Math.round(window.innerWidth * dpr * scale));
+    canvas.height = Math.max(2, Math.round(window.innerHeight * dpr * scale));
     W = canvas.width; H = canvas.height;
     minDim = Math.min(W, H);
     grainPattern = ctx.createPattern(grain, 'repeat');
@@ -121,6 +128,13 @@ window.HalcyonViz = function (canvas) {
   }
 
   function tick(now) {
+    /* phones: draw every other rAF — ambient gradients don't need 60fps,
+       but the audio scheduler needs the main thread back */
+    if (lite && (frame & 1)) {
+      frame++;
+      requestAnimationFrame(tick);
+      return;
+    }
     /* ---- gather & smooth audio bands ---- */
     let b = { bass: 0, mid: 0, treble: 0, energy: 0 };
     if (window.HalcyonAudio) b = window.HalcyonAudio.getBands();
@@ -155,8 +169,8 @@ window.HalcyonViz = function (canvas) {
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, W, H);
 
-    /* ---- aurora (rotating conic wash) ---- */
-    if (ctx.createConicGradient) {
+    /* ---- aurora (rotating conic wash) — desktop only ---- */
+    if (!lite && ctx.createConicGradient) {
       const cg = ctx.createConicGradient(t * 0.10, W * 0.5, H * 0.42);
       const a = 0.05 + s.energy * 0.07;
       cg.addColorStop(0.00, rgba(orbColors[0], a));
@@ -190,7 +204,7 @@ window.HalcyonViz = function (canvas) {
     }
 
     /* ---- stars ---- */
-    const starLim = starCount;
+    const starLim = lite ? Math.min(starCount, 40) : starCount;
     for (let i = 0; i < starLim; i++) {
       const st = stars[i];
       st.fy -= st.sp * dt * motionScale * (0.5 + s.energy);
@@ -207,8 +221,8 @@ window.HalcyonViz = function (canvas) {
     }
     ctx.globalAlpha = 1;
 
-    /* ---- grain ---- */
-    if (grainPattern && !reduced) {
+    /* ---- grain — desktop only ---- */
+    if (grainPattern && !reduced && !lite) {
       if (frame % 2 === 0) { grainJx = Math.random() * 160; grainJy = Math.random() * 160; }
       ctx.globalCompositeOperation = 'source-over';
       ctx.globalAlpha = 0.045;

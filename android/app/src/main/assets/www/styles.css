@@ -407,10 +407,12 @@ body.sleep-dim{cursor:none}
   .mixer-tracks{grid-template-columns:1fr 1fr 1fr;gap:10px}
   .track-name{font-size:12px}
   .toasts{bottom:calc(170px + env(safe-area-inset-bottom))}
-  /* lighter glass blur on phones: big GPU saving, fewer audio underruns */
+  /* lighter glass on phones: solid translucent fill instead of live
+     backdrop blur — big GPU saving, fewer audio underruns */
   .glass{
-    -webkit-backdrop-filter:blur(14px) saturate(140%);
-    backdrop-filter:blur(14px) saturate(140%);
+    -webkit-backdrop-filter:none;
+    backdrop-filter:none;
+    background:rgba(13,16,28,.72);
   }
 }
 @media (max-height:740px){

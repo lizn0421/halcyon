@@ -5,8 +5,11 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.PowerManager;
+import android.provider.Settings;
 import android.view.View;
 import android.view.WindowManager;
 import android.webkit.ConsoleMessage;
@@ -29,6 +32,7 @@ public class MainActivity extends Activity {
     private String lastPhase = "idle";
     private String lastMode = "focus";
     private int lastRem = -1;
+    private boolean askedBattery = false;
 
     /** Current live instance, used by PlaybackService to reach the WebView. */
     private static volatile MainActivity instance;
@@ -72,6 +76,9 @@ public class MainActivity extends Activity {
         webView.addJavascriptInterface(new Bridge(), "HalcyonAndroid");
         webView.loadUrl("file:///android_asset/www/index.html");
         setContentView(webView);
+
+        askedBattery = getSharedPreferences("halcyon", MODE_PRIVATE)
+                .getBoolean("askedBattery", false);
     }
 
     @Override
@@ -142,6 +149,21 @@ public class MainActivity extends Activity {
                         && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
                             != PackageManager.PERMISSION_GRANTED) {
                     requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
+                }
+                // ask once for the battery-optimization whitelist: MIUI's
+                // freezer otherwise kills background audio with the screen off
+                if (playing && !askedBattery) {
+                    askedBattery = true;
+                    getSharedPreferences("halcyon", MODE_PRIVATE).edit()
+                            .putBoolean("askedBattery", true).apply();
+                    PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                    if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                        try {
+                            startActivity(new Intent(
+                                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                    Uri.parse("package:" + getPackageName())));
+                        } catch (Exception e) { /* some ROMs block the dialog */ }
+                    }
                 }
             });
 
