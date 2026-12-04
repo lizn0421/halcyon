@@ -231,6 +231,15 @@ window.HalcyonViz = function (canvas) {
     if (!base) setMode('focus');
     resize();
     window.addEventListener('resize', resize);
+    // Recover from GPU-process crashes: a lost canvas context would leave
+    // a black screen forever. Re-acquire and keep going.
+    canvas.addEventListener('webglcontextlost', e => e.preventDefault());
+    const ctxLost = () => {
+      try { ctx.restore(); } catch (e) { /* not restorable */ }
+      setTimeout(() => { resize(); }, 60);
+    };
+    canvas.addEventListener('contextlost', ctxLost);
+    canvas.addEventListener('webglcontextrestored', () => resize());
     requestAnimationFrame(tick);
   }
 

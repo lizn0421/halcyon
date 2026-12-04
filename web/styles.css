@@ -145,7 +145,11 @@ button{font:inherit;color:inherit;background:none;border:none;cursor:pointer}
 .tagline.swap{opacity:0;transform:translateY(8px)}
 
 /* transport */
-.transport{position:relative;width:148px;height:148px;display:grid;place-items:center}
+/* transport — knob (ring + play button) stays perfectly concentric because
+   the End button lives OUTSIDE the knob and can never push the play
+   button off-center inside the ring */
+.transport{position:relative;display:flex;flex-direction:column;align-items:center;gap:14px}
+.knob{position:relative;width:148px;height:148px;display:grid;place-items:center}
 .ring{position:absolute;inset:0;width:100%;height:100%;transform:rotate(-90deg)}
 .ring-bg{fill:none;stroke:rgba(255,255,255,.1);stroke-width:4.5}
 .ring-fg{
@@ -395,10 +399,10 @@ body.sleep-dim{cursor:none}
   .brand-name{font-size:15px}
   .mode-btn{padding:8px 0;font-size:13px}
   .mode-switch{width:min(300px,100%)}
-  .transport{width:132px;height:132px}
+  .knob{width:132px;height:132px}
   .play-btn{width:80px;height:80px}
   .play-btn .ic{width:31px;height:31px}
-  .end-btn{position:static;transform:none;margin-top:4px;padding:7px 14px}
+  .end-btn{position:static;transform:none;padding:7px 14px}
   .chips button{padding:7px 14px;font-size:12.5px}
   .mixer-tracks{grid-template-columns:1fr 1fr 1fr;gap:10px}
   .track-name{font-size:12px}
@@ -413,7 +417,7 @@ body.sleep-dim{cursor:none}
   .stage-wrap{gap:14px}
   .stage{gap:10px}
   .time{font-size:clamp(44px,8.5vw,72px)}
-  .transport{width:118px;height:118px}
+  .knob{width:118px;height:118px}
   .play-btn{width:72px;height:72px}
   .play-btn .ic{width:28px;height:28px}
   .end-btn{right:-92px}
