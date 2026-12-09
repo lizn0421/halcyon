@@ -222,75 +222,147 @@ window.HalcyonAudio = (function () {
 
   /* ---------- noise & rain layers ---------- */
 
-  /* Pre-render the entire rain texture (bed + droplets + drips) into one
-     seamless ~26s stereo loop, offline. Playback is then a single looping
-     BufferSource instead of 20+ new nodes every second — the difference
-     between smooth audio and underrun crackles on phones. */
+  /* Real rain is three layers, pre-rendered offline into one seamless
+     ~30s stereo loop (playback stays a single looping BufferSource):
+
+     1. RAIN SCREEN — broadband filtered noise with slow amplitude
+        undulation. Real rain is not a steady hiss: intensity drifts.
+        Shaped with a 1/f-style random envelope + a slight lowpass that
+        opens/closes, mimicking sheets of rain ebbing and swelling.
+     2. DROPLET SOUP — dozens of tiny wideband taps per second. Each tap
+        is a 2-8ms noise burst through a LOW-Q bandpass (Q~1): the low Q
+        is the key to realism — the old high-Q (4-9) version sounded like
+        isolated "tick... tick..." static instead of continuous patter.
+        Taps overlap and fuse into a wash; density itself modulates with
+        the rain-screen envelope (rain comes in waves).
+     3. HEAVY DROPS — occasional 60-150ms "plok" resonances (2-3 pole
+        bandpass + fast pitch fall), like big drops hitting a leaf or sill,
+        sparse enough to read as texture, not percussion. */
   function renderRainLoop() {
     if (E.rainLoopPromise) return E.rainLoopPromise;
     const ctx = E.ctx;
     const sr = ctx.sampleRate;
-    const DUR = 26, N = Math.floor(sr * DUR), F = Math.floor(sr * 0.5);
+    const DUR = 30, N = Math.floor(sr * DUR), F = Math.floor(sr * 1.2);
     E.rainLoopPromise = new Promise((resolve) => {
       const oc = new (window.OfflineAudioContext || window.webkitOfflineAudioContext)(2, N + F, sr);
-        const src = oc.createBufferSource();
-        src.buffer = makeWhiteBuf(oc, N + F);
-        const hp = oc.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 400;
-        const lp = oc.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 8200;
-        const bed = oc.createGain(); bed.gain.value = 0.42;
-        src.connect(hp); hp.connect(lp); lp.connect(bed); bed.connect(oc.destination);
-        src.start(0);
-        // droplets: filtered noise bursts, ~5/s average
-        let t = 0.05;
-        while (t < DUR - 0.3) {
-          const d = oc.createBufferSource();
-          d.buffer = src.buffer;
-          d.playbackRate.value = rnd(0.8, 1.3);
-          const dur = rnd(0.03, 0.09);
-          const bp = oc.createBiquadFilter();
-          bp.type = 'bandpass';
-          bp.frequency.value = rnd(1200, 5200);
-          bp.Q.value = rnd(4, 9);
-          const g = oc.createGain();
-          g.gain.setValueAtTime(0, t);
-          g.gain.linearRampToValueAtTime(rnd(0.032, 0.104), t + 0.010);
-          g.gain.exponentialRampToValueAtTime(0.0001, t + dur + rnd(0.06, 0.2));
-          d.connect(bp); bp.connect(g); g.connect(oc.destination);
-          d.start(t, Math.random() * 1.4, dur + 0.3);
-          t += rnd(0.07, 0.32);
-        }
-        // drips: pitched sine blips
-        t = 0.4;
-        while (t < DUR - 0.4) {
-          const o = oc.createOscillator();
-          o.type = 'sine';
-          const f = rnd(700, 1500);
-          o.frequency.setValueAtTime(f, t);
-          o.frequency.exponentialRampToValueAtTime(f * rnd(0.5, 0.75), t + 0.14);
-          const g = oc.createGain();
-          g.gain.setValueAtTime(0, t);
-          g.gain.linearRampToValueAtTime(rnd(0.016, 0.04), t + 0.008);
-          g.gain.exponentialRampToValueAtTime(0.0001, t + 0.22);
-          o.connect(g); g.connect(oc.destination);
-          o.start(t); o.stop(t + 0.3);
-          t += rnd(0.8, 3.8);
-        }
-        oc.startRendering().then((rendered) => {
-          // fold-back crossfade tail into head for a seamless loop
-          const out = ctx.createBuffer(2, N, sr);
-          for (let ch = 0; ch < 2; ch++) {
-            const src = rendered.getChannelData(ch);
-            const dst = out.getChannelData(ch);
-            for (let i = 0; i < N; i++) {
-              if (i < F) {
-                const w = i / F;
-                dst[i] = src[i] * w + src[N + i] * (1 - w);
-              } else dst[i] = src[i];
-            }
+
+      /* ---- 1. rain screen ---- */
+      const screen = oc.createBufferSource();
+      screen.buffer = makeWhiteBuf(oc, N + F);
+      screen.loop = true;
+      // pink-ish tilt: white noise → gentle LP, then a peaking cut of the
+      // very top end. Real rain energy rolls off below ~10 kHz.
+      const sHP = oc.createBiquadFilter(); sHP.type = 'highpass'; sHP.frequency.value = 350;
+      const sLP = oc.createBiquadFilter(); sLP.type = 'lowpass'; sLP.frequency.value = 7000;
+      const sPK = oc.createBiquadFilter(); sPK.type = 'peaking';
+      sPK.frequency.value = 5500; sPK.Q.value = 0.8; sPK.gain.value = -4;
+      // slow swell: intensity envelope that the droplet soup follows too
+      const swell = oc.createGain();
+      screen.connect(sHP); sHP.connect(sPK); sPK.connect(sLP); sLP.connect(swell);
+      swell.connect(oc.destination);
+      // envelope automation: rain ebbing & swelling over the loop
+      const swellTargets = [0.55, 0.8, 1.0, 0.85, 1.15, 0.9, 0.7, 1.05, 0.95, 0.6, 0.85, 1.0];
+      swell.gain.setValueAtTime(0.35, 0);
+      swellTargets.forEach((v, i) => {
+        swell.gain.linearRampToValueAtTime(v * 0.45, (i + 1) * DUR / swellTargets.length);
+      });
+      // micro-flutter on top of the slow swell (rain is never still)
+      const flutter = oc.createOscillator();
+      flutter.frequency.value = 0.9;
+      const flutterG = oc.createGain(); flutterG.gain.value = 0.05;
+      flutter.connect(flutterG); flutterG.connect(swell.gain);
+      flutter.start(0);
+      screen.start(0);
+
+      /* ---- 2. droplet soup ---- */
+      // gain rides the same swell curve so patter density follows intensity
+      const soupGain = oc.createGain(); soupGain.gain.value = 1;
+      flutterG.connect(soupGain.gain);
+      soupGain.connect(oc.destination);
+      let t = 0.02;
+      let nextSwellI = 0;
+      while (t < DUR - 0.2) {
+        // density modulated by the swell curve (evaluated at drop time)
+        const phase = (t / DUR) * swellTargets.length;
+        while (nextSwellI < Math.floor(phase) && nextSwellI < swellTargets.length) nextSwellI++;
+        const intensity = 0.55 + 0.75 * (swellTargets[Math.min(nextSwellI, swellTargets.length - 1)] || 1);
+        const drop = oc.createBufferSource();
+        drop.buffer = screen.buffer;
+        drop.playbackRate.value = rnd(0.85, 1.25);
+        const dur = rnd(0.002, 0.008);
+        const bp = oc.createBiquadFilter();
+        bp.type = 'bandpass';
+        bp.frequency.value = rnd(1400, 4800);
+        bp.Q.value = rnd(0.7, 1.4);          // LOW Q → wideband tap, fuses with neighbours
+        const g = oc.createGain();
+        const peak = rnd(0.02, 0.055) * intensity;
+        g.gain.setValueAtTime(0, t);
+        g.gain.linearRampToValueAtTime(peak, t + dur * 0.5);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + dur + rnd(0.01, 0.03));
+        drop.connect(bp); bp.connect(g); g.connect(soupGain);
+        drop.start(t, Math.random() * (N / sr - 0.1), dur + 0.05);
+        // spacing: 20-55 drops/s depending on intensity (real rain: 30-100+)
+        t += rnd(0.018, 0.05) / intensity;
+      }
+
+      /* ---- 3. heavy drops ---- */
+      t = 0.3;
+      while (t < DUR - 0.5) {
+        const o = oc.createBufferSource();
+        o.buffer = screen.buffer;
+        o.playbackRate.value = rnd(0.5, 0.9);
+        const bp = oc.createBiquadFilter();
+        bp.type = 'bandpass';
+        bp.frequency.setValueAtTime(rnd(900, 2200), t);
+        bp.frequency.exponentialRampToValueAtTime(rnd(300, 700), t + 0.09);
+        bp.Q.value = rnd(2.5, 4);
+        const g = oc.createGain();
+        g.gain.setValueAtTime(0, t);
+        g.gain.linearRampToValueAtTime(rnd(0.05, 0.11), t + 0.003);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + rnd(0.06, 0.15));
+        o.connect(bp); bp.connect(g); g.connect(oc.destination);
+        o.start(t, Math.random() * (N / sr - 0.2), 0.25);
+        t += rnd(1.2, 4.5);
+      }
+
+      oc.startRendering().then((rendered) => {
+        // rendered L/R are identical (mono sources up-mixed). Decorrelate:
+        // offset R by ~13ms (beyond the ~10ms Haas fusion window is not
+        // needed — a few ms reads as width, not echo), then comb-filter
+        // each channel differently. Result: a wide, outside-the-head
+        // soundfield like real rain recordings.
+        const comb = (data, delaySamples) => {
+          const out = new Float32Array(data.length);
+          for (let i = 0; i < data.length; i++) {
+            out[i] = 0.62 * data[i] + 0.38 * data[Math.max(0, i - delaySamples)];
           }
-          E.rainLoopBuf = out;
-          resolve();
-        });
+          return out;
+        };
+        const raw = rendered.getChannelData(0);
+        const dL = comb(raw, Math.floor(sr * 0.0029));
+        const rawR = rendered.getChannelData(1);
+        // shift R by 13ms of *content* (samples from further in), then comb
+        const shift = Math.floor(sr * 0.013);
+        const shiftedR = new Float32Array(rawR.length);
+        for (let i = 0; i < rawR.length; i++) shiftedR[i] = rawR[Math.min(rawR.length - 1, i + shift)];
+        const dR = comb(shiftedR, Math.floor(sr * 0.0041));
+        // normalize: keep peaks at -6 dBFS so the layer rides the mixer safely
+        let peak = 1e-6;
+        for (const d of [dL, dR]) for (let i = 0; i < d.length; i++) { const a = Math.abs(d[i]); if (a > peak) peak = a; }
+        const norm = 0.5 / peak;
+        // fold-back crossfade tail into head for a seamless loop
+        const out = ctx.createBuffer(2, N, sr);
+        for (let ch = 0; ch < 2; ch++) {
+          const src = ch === 0 ? dL : dR;
+          const dst = out.getChannelData(ch);
+          for (let i = 0; i < N; i++) {
+            const v = i < F ? src[i] * (i / F) + src[N + i] * (1 - i / F) : src[i];
+            dst[i] = v * norm;
+          }
+        }
+        E.rainLoopBuf = out;
+        resolve();
+      });
     });
     return E.rainLoopPromise;
   }
@@ -316,13 +388,18 @@ window.HalcyonAudio = (function () {
     E.brownSrc.connect(bHP); bHP.connect(bLP); bLP.connect(E.layers.brown);
     E.brownSrc.start();
 
-    // rain: one pre-rendered seamless loop (bed + droplets + drips)
+    // rain: one pre-rendered seamless loop (screen + patter + heavy drops)
     renderRainLoop().then(() => {
       if (!E.noiseOn || !E.rainLoopBuf) return;
       const s = ctx.createBufferSource();
       s.buffer = E.rainLoopBuf;
       s.loop = true;
-      s.connect(E.layers.rain);
+      // gentle fade-in: the loop renders async; don't let it pop in
+      const fade = ctx.createGain();
+      const t0 = ctx.currentTime;
+      fade.gain.setValueAtTime(0, t0);
+      fade.gain.linearRampToValueAtTime(1, t0 + 1.5);
+      s.connect(fade); fade.connect(E.layers.rain);
       s.start();
       E.rainSrc = s;
     });
